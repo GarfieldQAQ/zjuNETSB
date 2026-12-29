@@ -1,0 +1,3 @@
+#!/bin/sh
+[ "$1" = zjuNetSB0 ] || exit 0
+exec /usr/sbin/ip -4 route replace default dev zjuNetSB0 metric 5

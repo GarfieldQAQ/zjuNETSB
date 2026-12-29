@@ -1,0 +1,17 @@
+[Unit]
+Description=zjuNetSB - ZJU Network Socket Bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=forking
+PIDFile=/run/zjuNetSB/pid
+ExecStart=/usr/local/lib/zjuNetSB/zjuNetSB start
+ExecStop=/usr/local/lib/zjuNetSB/zjuNetSB stop
+Restart=always
+RestartSec=30
+TimeoutStartSec=50
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

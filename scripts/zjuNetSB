@@ -1,0 +1,119 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+d=/run/zjuNetSB
+src=$(dirname "$(realpath "$0")")
+config=/etc/zjuNetSB/.env
+fail() { echo "$1" >&2; exit 1; }
+banner() {
+    cat <<'EOF'
+       _       _   _      _   ____  ____
+ ____ (_)_   _| \ | | ___| |_/ ___|| __ )
+|_  / | | | | |  \| |/ _ \ __\___ \|  _ \
+ / /  | | |_| | |\  |  __/ |_ ___) | |_) |
+/___|_/ |\__,_|_| \_|\___|\__|____/|____/
+    |__/   ZJU Network Socket Bridge
+
+Usage: zjuNetSB start|status|stop|check-env|help
+EOF
+}
+read_config() {
+    local key value field
+    unset ZJUNETSB_DEVICE ZJUNETSB_SOURCE_IP ZJUNETSB_DNS ZJUNETSB_SERVER ZJUNETSB_USER ZJUNETSB_PASSWORD
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        case $line in ''|'#'*) continue ;; esac
+        [[ $line == *=* ]] || fail "Invalid .env line"
+        key=${line%%=*}
+        value=${line#*=}
+        case $key in
+            ZJUNETSB_DEVICE|ZJUNETSB_SOURCE_IP|ZJUNETSB_DNS|ZJUNETSB_SERVER|ZJUNETSB_USER|ZJUNETSB_PASSWORD)
+                printf -v "$key" '%s' "$value" ;;
+            *) fail "Unknown .env key" ;;
+        esac
+    done < "$config"
+    for field in ZJUNETSB_DEVICE ZJUNETSB_SOURCE_IP ZJUNETSB_DNS ZJUNETSB_SERVER ZJUNETSB_USER ZJUNETSB_PASSWORD; do
+        [[ -n ${!field:-} ]] || fail "Missing $field"
+    done
+    [[ $ZJUNETSB_DEVICE =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,14}$ ]] || fail "Invalid device"
+    [[ $ZJUNETSB_SERVER =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || fail "Invalid server"
+    for field in "$ZJUNETSB_SOURCE_IP" "$ZJUNETSB_DNS"; do
+        [[ $field =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || fail "Invalid IPv4 format"
+    done
+}
+quote_ppp() {
+    local s=$1
+    s=${s//\\/\\\\}
+    printf '"%s"' "${s//\"/\\\"}"
+}
+alive() {
+    local p
+    [[ -s pid ]] && read -r p <pid && [[ $p =~ ^[0-9]+$ && -r /proc/$p/cmdline ]] &&
+        grep -Fxq -e "$d/tunnel.py" -e "$d/tunnel-c" < <(tr '\0' '\n' <"/proc/$p/cmdline")
+}
+stop() {
+    if alive; then
+        kill "$(cat pid)" || :
+        for i in {1..35}; do alive || break; sleep .2; done
+        if alive; then fail "Client still running"; fi
+    fi
+    rm -f pid options
+}
+case ${1:-} in
+    help|-h|--help) banner; exit 0 ;;
+    check-env) config=${2:-$config}; read_config; exit 0 ;;
+esac
+(( EUID == 0 )) || fail "Run with sudo"
+install -d -m 700 "$d"
+exec 9>"$d/lock"
+flock -n 9 || fail "Client is busy"
+cd "$d"
+case ${1:-status} in
+    stop) stop; exit ;;
+    status) alive && ip -4 -br addr show dev zjuNetSB0 | grep '/' || exit 1; exit ;;
+    start) ;;
+    *) banner >&2; exit 1 ;;
+esac
+if alive; then fail "Already running"; fi
+stop
+[[ $(stat -c '%u:%a' "$config") == 0:600 ]] || fail "Expected root-owned .env with mode 600"
+read_config
+dev=$ZJUNETSB_DEVICE
+ip route get "$ZJUNETSB_DNS" from "$ZJUNETSB_SOURCE_IP" | grep -Fwq "$dev" || fail "Check DNS route"
+addr=$(dig -b "$ZJUNETSB_SOURCE_IP" +time=3 +tries=2 +short @"$ZJUNETSB_DNS" "$ZJUNETSB_SERVER" A |
+    awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && !found {print;found=1}')
+[[ -n $addr ]] || fail "DNS lookup failed"
+ip route get "$addr" oif "$dev" | grep -Fwq "$dev" || fail "Check server route"
+trap stop EXIT
+{
+    printf 'name %s\npassword %s\n' "$(quote_ppp "$ZJUNETSB_USER")" "$(quote_ppp "$ZJUNETSB_PASSWORD")"
+    cat <<EOF
+noauth
+nodefaultroute
+ifname zjuNetSB0
+linkname zjuNetSB
+mtu 1400
+mru 1400
+logfile $d/ppp.log
+EOF
+} >options
+unset ZJUNETSB_USER ZJUNETSB_PASSWORD
+case $(cat "$src/backend") in
+    py) install -m 700 "$src/tunnel.py" "$d/tunnel.py"; cmd=(python3 -I "$d/tunnel.py") ;;
+    c) install -m 700 "$src/tunnel-c" "$d/tunnel-c"; cmd=("$d/tunnel-c") ;;
+    *) fail "Invalid backend" ;;
+esac
+: >ppp.log
+nohup "${cmd[@]}" "$addr" "$dev" </dev/null >client.log 2>&1 9>&- &
+echo $! >pid
+for i in {1..50}; do
+    sleep .5
+    alive || break
+    if ip -4 -br addr show dev zjuNetSB0 2>/dev/null | grep -q '/'; then
+        rm -f options
+        trap - EXIT
+        exit 0
+    fi
+done
+fail "Connection failed. Check /run/zjuNetSB/client.log and ppp.log"
